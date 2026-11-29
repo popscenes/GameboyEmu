@@ -39,6 +39,13 @@
 #define NR52_BIT_CH3_ON 0x04
 #define NR52_BIT_CH4_ON 0x08
 
+#define NR10_SWEEP_PERIOD_MASK 0x70
+#define NR10_SWEEP_PERIOD_SHIFT 4
+#define NR10_SWEEP_DECREASE_BIT 0x08
+#define NR10_SWEEP_SHIFT_MASK 0x07
+#define SWEEP_PERIOD_ZERO_RELOAD 8 // a sweep period of 0 reloads the timer with 8
+#define FREQUENCY_MAX 2047
+
 #define NRX1_DUTY_MASK 0xC0
 #define NRX1_DUTY_SHIFT 6
 #define NRX1_LENGTH_MASK 0x3F
@@ -80,7 +87,12 @@ typedef struct {
 typedef struct {
 	uint8_t registers[APU_REGISTER_COUNT];
 	uint8_t waveRam[WAVE_RAM_SIZE];
+	pulseChannel_t channel1;
 	pulseChannel_t channel2;
+	// Channel 1 only: frequency sweep state
+	bool sweepEnabled;
+	uint8_t sweepTimer;
+	uint16_t sweepShadowFrequency;
 	uint16_t frameSequencerCycles;
 	uint8_t frameSequencerStep;
 	uint32_t sampleCycleAccumulator;

@@ -8,6 +8,15 @@ static void apuStepFrameSequencer(apu_t* apu, uint8_t cycles);
 static void apuClockChannel2Length(apu_t* apu);
 static void apuClockChannel2Envelope(apu_t* apu);
 
+static uint16_t apuChannel1Period(apu_t* apu);
+static void apuTriggerChannel1(apu_t* apu);
+static void apuStepChannel1(apu_t* apu, uint8_t cycles);
+static uint8_t apuChannel1Output(apu_t* apu);
+static void apuClockChannel1Length(apu_t* apu);
+static void apuClockChannel1Envelope(apu_t* apu);
+static void apuClockChannel1Sweep(apu_t* apu);
+static uint16_t apuChannel1SweepCalculate(apu_t* apu);
+
 // Bits that always read back as 1 (write-only or unused bits), indexed from NR10
 static const uint8_t apuRegisterReadMasks[APU_REGISTER_COUNT] = {
 	0x80, 0x3F, 0x00, 0xFF, 0xBF, // NR10-NR14
@@ -35,6 +44,7 @@ void apuInit(apu_t* apu)
 void apuStep(apu_t* apu, uint8_t cycles)
 {
 	apuStepFrameSequencer(apu, cycles);
+	apuStepChannel1(apu, cycles);
 	apuStepChannel2(apu, cycles);
 
 	apu->sampleCycleAccumulator += cycles * APU_SAMPLE_RATE;
@@ -66,6 +76,10 @@ uint8_t apuReadByte(apu_t* apu, uint16_t address)
 	if (address == IO_REG_NR52)
 	{
 		uint8_t status = APU_REG(apu, IO_REG_NR52) & NR52_BIT_POWER;
+		if (apu->channel1.enabled)
+		{
+			status |= NR52_BIT_CH1_ON;
+		}
 		if (apu->channel2.enabled)
 		{
 			status |= NR52_BIT_CH2_ON;
@@ -90,6 +104,24 @@ void apuWriteByte(apu_t* apu, uint16_t address, uint8_t value)
 	}
 
 	APU_REG(apu, address) = value;
+
+	if (address == IO_REG_NR11)
+	{
+		apu->channel1.lengthCounter = PULSE_LENGTH_MAX - (value & NRX1_LENGTH_MASK);
+	}
+
+	if (address == IO_REG_NR12)
+	{
+		if ((value & NRX2_DAC_MASK) == 0)
+		{
+			apu->channel1.enabled = false;
+		}
+	}
+
+	if (address == IO_REG_NR14 && (value & NRX4_TRIGGER_BIT))
+	{
+		apuTriggerChannel1(apu);
+	}
 
 	if (address == IO_REG_NR21)
 	{
@@ -184,7 +216,7 @@ static uint8_t apuChannel2Output(apu_t* apu)
 static float apuMixSample(apu_t* apu)
 {
 	
-	return apuChannel2Output(apu) / (float)CHANNEL_MAX_VOLUME;
+	return (apuChannel2Output(apu) + apuChannel1Output(apu)) / (float)(CHANNEL_MAX_VOLUME*2);
 }
 
 // Called every instruction. Every FRAME_SEQUENCER_PERIOD cycles, advance
@@ -205,10 +237,17 @@ static void apuStepFrameSequencer(apu_t* apu, uint8_t cycles)
 	if (apu->frameSequencerStep % 2 == 0)
 	{
 		apuClockChannel2Length(apu);
+		apuClockChannel1Length(apu);
 	}
 	if (apu->frameSequencerStep == 7)
 	{
 		apuClockChannel2Envelope(apu);
+		apuClockChannel1Envelope(apu);
+	}
+
+	if (apu->frameSequencerStep == 2 || apu->frameSequencerStep == 6)
+	{
+		apuClockChannel1Sweep(apu);
 	}
 
 	apu->frameSequencerStep++;
@@ -217,6 +256,7 @@ static void apuStepFrameSequencer(apu_t* apu, uint8_t cycles)
 		apu->frameSequencerStep = 0;
 	}
 
+	
 	
 }
 
@@ -265,8 +305,208 @@ static void apuClockChannel2Envelope(apu_t* apu)
 				apu->channel2.volume--;
 			}
 		}
+	}
+}
 
-		
+// ---------------- Channel 1: pulse + frequency sweep ----------------
+// Same as channel 2, but using NR11-NR14, plus the sweep unit (NR10).
+
+static uint16_t apuChannel1Period(apu_t* apu)
+{
+	uint8_t nr13 = APU_REG(apu, IO_REG_NR13);
+	uint8_t nr14 = APU_REG(apu, IO_REG_NR14);
+	uint16_t frequency = (nr14 & NRX4_FREQUENCY_HIGH_MASK) << 8 | nr13;
+	return (FREQUENCY_TIMER_BASE - frequency) * PULSE_FREQUENCY_TIMER_MULTIPLIER;
+}
+
+static void apuTriggerChannel1(apu_t* apu)
+{
+	uint8_t nr12 = APU_REG(apu, IO_REG_NR12);
+	uint8_t nr10 = APU_REG(apu, IO_REG_NR10);
+	uint8_t nr13 = APU_REG(apu, IO_REG_NR13);
+	uint8_t nr14 = APU_REG(apu, IO_REG_NR14);
+
+	
+
+	apu->channel1.enabled = true;
+	if ((nr12 & NRX2_DAC_MASK) == 0)
+	{
+		apu->channel1.enabled = false;
+	}
+	apu->channel1.volume = (nr12 & NRX2_VOLUME_MASK) >> NRX2_VOLUME_SHIFT;
+	apu->channel1.frequencyTimer = apuChannel1Period(apu);
+	if (apu->channel1.lengthCounter == 0)
+	{
+		apu->channel1.lengthCounter = PULSE_LENGTH_MAX;
 	}
 
+	apu->channel1.envelopeTimer = (nr12 & NRX2_ENVELOPE_PERIOD_MASK);
+
+	uint8_t period = (nr10 & NR10_SWEEP_PERIOD_MASK) >> NR10_SWEEP_PERIOD_SHIFT;
+	uint8_t shift = nr10 & NR10_SWEEP_SHIFT_MASK;
+
+	apu->sweepShadowFrequency = (nr14 & NRX4_FREQUENCY_HIGH_MASK) << 8 | nr13;
+
+	if (period == 0)
+	{
+		apu->sweepTimer = SWEEP_PERIOD_ZERO_RELOAD;
+	}
+	else
+	{
+		apu->sweepTimer = period;
+	}
+
+	apu->sweepEnabled = false;
+	if (shift > 0 || period > 0)
+	{
+		apu->sweepEnabled = true;
+	}
+
+	if (shift > 0)
+	{
+		apuChannel1SweepCalculate(apu);
+	}
+}
+
+static void apuStepChannel1(apu_t* apu, uint8_t cycles)
+{
+	uint8_t remainingCycles = cycles;
+	while (remainingCycles > 0)
+	{
+
+		if (apu->channel1.frequencyTimer <= remainingCycles)
+		{
+			remainingCycles -= apu->channel1.frequencyTimer;
+			apu->channel1.frequencyTimer = apuChannel1Period(apu);
+			apu->channel1.dutyStep++;
+			if (apu->channel1.dutyStep > 7)
+			{
+				apu->channel1.dutyStep = 0;
+			}
+		}
+		else
+		{
+			apu->channel1.frequencyTimer -= remainingCycles;
+			remainingCycles = 0;
+		}
+	}
+}
+
+static uint8_t apuChannel1Output(apu_t* apu)
+{
+	if (!apu->channel1.enabled)
+	{
+		return 0;
+	}
+
+	uint8_t nr11 = APU_REG(apu, IO_REG_NR11);
+	uint8_t duty = (nr11 & NRX1_DUTY_MASK) >> NRX1_DUTY_SHIFT;
+
+	if (dutyPatterns[duty][apu->channel1.dutyStep] == 1)
+	{
+		return apu->channel1.volume;
+	}
+
+	return 0;
+}
+
+static void apuClockChannel1Length(apu_t* apu)
+{
+	uint8_t nr14 = APU_REG(apu, IO_REG_NR14);
+	if ((nr14 & NRX4_LENGTH_ENABLE_BIT) && apu->channel1.lengthCounter > 0)
+	{
+		apu->channel1.lengthCounter--;
+		if (apu->channel1.lengthCounter == 0)
+		{
+			apu->channel1.enabled = false;
+		}
+	}
+}
+
+static void apuClockChannel1Envelope(apu_t* apu)
+{
+	uint8_t nr12 = APU_REG(apu, IO_REG_NR12);
+	uint8_t period = (nr12 & NRX2_ENVELOPE_PERIOD_MASK);
+	if (period == 0)
+	{
+		return;
+	}
+
+	apu->channel1.envelopeTimer--;
+	if (apu->channel1.envelopeTimer == 0)
+	{
+		apu->channel1.envelopeTimer = period;
+		if (nr12 & NRX2_ENVELOPE_INCREASE_BIT)
+		{
+			apu->channel1.volume++;
+			if (apu->channel1.volume > CHANNEL_MAX_VOLUME)
+			{
+				apu->channel1.volume = CHANNEL_MAX_VOLUME;
+			}
+		}
+		else
+		{
+			if (apu->channel1.volume > 0)
+			{
+				apu->channel1.volume--;
+			}
+		}
+	}
+}
+
+// 128 Hz (frame sequencer steps 2 and 6).
+static void apuClockChannel1Sweep(apu_t* apu)
+{
+	uint8_t nr10 = APU_REG(apu, IO_REG_NR10);
+	uint8_t shift = nr10 & NR10_SWEEP_SHIFT_MASK;
+	uint8_t period = (nr10 & NR10_SWEEP_PERIOD_MASK) >> NR10_SWEEP_PERIOD_SHIFT;
+
+	if (apu->sweepTimer > 0) {
+		apu->sweepTimer--;
+	}
+	if (apu->sweepTimer == 0) {
+		if (period == 0)
+		{
+			apu->sweepTimer = SWEEP_PERIOD_ZERO_RELOAD;
+		}
+		else
+		{
+			apu->sweepTimer = period;
+		}
+		
+		if (apu->sweepEnabled && period != 0)
+		{
+			uint16_t newFreq = apuChannel1SweepCalculate(apu);
+			if (newFreq <= FREQUENCY_MAX && shift != 0)
+			{
+				apu->sweepShadowFrequency = newFreq;
+				APU_REG(apu, IO_REG_NR13) = newFreq & 0xFF;
+				APU_REG(apu, IO_REG_NR14) = (APU_REG(apu, IO_REG_NR14) & ~NRX4_FREQUENCY_HIGH_MASK) | newFreq >> 8;
+				apuChannel1SweepCalculate(apu);
+			}
+		}
+	}
+}
+
+// Returns shadow +/- (shadow >> shift). Disables channel 1 if the result is over FREQUENCY_MAX.
+static uint16_t apuChannel1SweepCalculate(apu_t* apu)
+{
+	uint8_t nr10 = APU_REG(apu, IO_REG_NR10);
+	uint8_t shift = nr10 & NR10_SWEEP_SHIFT_MASK;
+	bool decrease = (nr10 & NR10_SWEEP_DECREASE_BIT) != 0;
+
+	uint16_t delta = apu->sweepShadowFrequency >> shift;
+
+	uint16_t newFreq = apu->sweepShadowFrequency - delta;
+	if (!decrease)
+	{
+		newFreq = apu->sweepShadowFrequency + delta;
+	}
+
+
+	if (newFreq > FREQUENCY_MAX)
+	{
+		apu->channel1.enabled = false;
+	}
+	return newFreq;
 }
