@@ -128,17 +128,26 @@ int main(int argc, char* args[])
 			GameBoyAudioQueue(&audio, gb.apu.samples, gb.apu.sampleCount);
 			gb.apu.sampleCount = 0;
 
-			QueryPerformanceCounter(&FrameEnd);
-
-			ElapsedNanoseconds.QuadPart = FrameEnd.QuadPart - FrameStart.QuadPart;
-
-			ElapsedNanoseconds.QuadPart *= 1000000000;
-			ElapsedNanoseconds.QuadPart /= Frequency.QuadPart;
-
-			int64_t timeLeftInFrame = 16740000 - ElapsedNanoseconds.QuadPart;
-			if (timeLeftInFrame > 0)
+			if (GameBoyAudioIsActive(&audio))
 			{
-				SDL_Delay(timeLeftInFrame / 1000000);
+				// The sound card sets the pace: wait until it has played enough of the queue
+				GameBoyAudioWaitForSpace(&audio);
+			}
+			else
+			{
+				// No audio: fall back to timing frames with the clock
+				QueryPerformanceCounter(&FrameEnd);
+
+				ElapsedNanoseconds.QuadPart = FrameEnd.QuadPart - FrameStart.QuadPart;
+
+				ElapsedNanoseconds.QuadPart *= 1000000000;
+				ElapsedNanoseconds.QuadPart /= Frequency.QuadPart;
+
+				int64_t timeLeftInFrame = 16740000 - ElapsedNanoseconds.QuadPart;
+				if (timeLeftInFrame > 0)
+				{
+					SDL_Delay(timeLeftInFrame / 1000000);
+				}
 			}
 
 			QueryPerformanceCounter(&FrameStart);

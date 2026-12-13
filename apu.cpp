@@ -17,6 +17,12 @@ static void apuClockChannel1Envelope(apu_t* apu);
 static void apuClockChannel1Sweep(apu_t* apu);
 static uint16_t apuChannel1SweepCalculate(apu_t* apu);
 
+static uint16_t apuChannel3Period(apu_t* apu);
+static void apuTriggerChannel3(apu_t* apu);
+static void apuStepChannel3(apu_t* apu, uint8_t cycles);
+static uint8_t apuChannel3Output(apu_t* apu);
+static void apuClockChannel3Length(apu_t* apu);
+
 // Bits that always read back as 1 (write-only or unused bits), indexed from NR10
 static const uint8_t apuRegisterReadMasks[APU_REGISTER_COUNT] = {
 	0x80, 0x3F, 0x00, 0xFF, 0xBF, // NR10-NR14
@@ -34,6 +40,10 @@ static const uint8_t dutyPatterns[DUTY_PATTERN_COUNT][DUTY_PATTERN_STEPS] = {
 	{ 0, 1, 1, 1, 1, 1, 1, 0 },
 };
 
+// NR32 output level code -> how far to shift the 4-bit sample right.
+// 0 = mute (shift 4 leaves nothing), 1 = 100%, 2 = 50%, 3 = 25%
+static const uint8_t waveVolumeShifts[4] = { 4, 0, 1, 2 };
+
 void apuInit(apu_t* apu)
 {
 	APU_REG(apu, IO_REG_NR50) = 0x77;
@@ -46,6 +56,7 @@ void apuStep(apu_t* apu, uint8_t cycles)
 	apuStepFrameSequencer(apu, cycles);
 	apuStepChannel1(apu, cycles);
 	apuStepChannel2(apu, cycles);
+	apuStepChannel3(apu, cycles);
 
 	apu->sampleCycleAccumulator += cycles * APU_SAMPLE_RATE;
 	while (apu->sampleCycleAccumulator >= APU_CLOCK_HZ)
@@ -83,6 +94,10 @@ uint8_t apuReadByte(apu_t* apu, uint16_t address)
 		if (apu->channel2.enabled)
 		{
 			status |= NR52_BIT_CH2_ON;
+		}
+		if (apu->channel3.enabled)
+		{
+			status |= NR52_BIT_CH3_ON;
 		}
 		return status | readMask;
 	}
@@ -141,6 +156,24 @@ void apuWriteByte(apu_t* apu, uint16_t address, uint8_t value)
 	if (address == IO_REG_NR24 && (value & NRX4_TRIGGER_BIT))
 	{
 		apuTriggerChannel2(apu);
+	}
+
+	if (address == IO_REG_NR30)
+	{
+		if ((value & NR30_DAC_BIT) == 0)
+		{
+			apu->channel3.enabled = false;
+		}
+	}
+
+	if (address == IO_REG_NR31)
+	{
+		apu->channel3.lengthCounter = WAVE_LENGTH_MAX - value;
+	}
+
+	if (address == IO_REG_NR34 && (value & NRX4_TRIGGER_BIT))
+	{
+		apuTriggerChannel3(apu);
 	}
 }
 
@@ -216,7 +249,7 @@ static uint8_t apuChannel2Output(apu_t* apu)
 static float apuMixSample(apu_t* apu)
 {
 	
-	return (apuChannel2Output(apu) + apuChannel1Output(apu)) / (float)(CHANNEL_MAX_VOLUME*2);
+	return (apuChannel2Output(apu) + apuChannel1Output(apu) + apuChannel3Output(apu)) / (float)(CHANNEL_MAX_VOLUME*3);
 }
 
 // Called every instruction. Every FRAME_SEQUENCER_PERIOD cycles, advance
@@ -238,6 +271,7 @@ static void apuStepFrameSequencer(apu_t* apu, uint8_t cycles)
 	{
 		apuClockChannel2Length(apu);
 		apuClockChannel1Length(apu);
+		apuClockChannel3Length(apu);
 	}
 	if (apu->frameSequencerStep == 7)
 	{
@@ -509,4 +543,96 @@ static uint16_t apuChannel1SweepCalculate(apu_t* apu)
 		apu->channel1.enabled = false;
 	}
 	return newFreq;
+}
+// ---------------- Channel 3: wave ----------------
+// Plays 32 4-bit samples from wave RAM (FF30-FF3F) instead of a duty pattern.
+// No envelope: volume is a fixed shift chosen by NR32.
+
+// Same idea as the pulse period, but x2 instead of x4 (WAVE_FREQUENCY_TIMER_MULTIPLIER).
+static uint16_t apuChannel3Period(apu_t* apu)
+{
+	uint8_t nr33 = APU_REG(apu, IO_REG_NR33);
+	uint8_t nr34 = APU_REG(apu, IO_REG_NR34);
+	uint16_t frequency = (nr34 & NRX4_FREQUENCY_HIGH_MASK) << 8 | nr33;
+	return (FREQUENCY_TIMER_BASE - frequency) * WAVE_FREQUENCY_TIMER_MULTIPLIER;
+	return 0;
+}
+
+static void apuTriggerChannel3(apu_t* apu)
+{
+	uint8_t nr30 = APU_REG(apu, IO_REG_NR30);
+
+	apu->channel3.enabled = true;
+	if ((nr30 & NR30_DAC_BIT) == 0)
+	{
+		apu->channel3.enabled = false;
+	}
+	apu->channel3.frequencyTimer = apuChannel3Period(apu);
+	apu->channel3.position = 0;
+	if (apu->channel3.lengthCounter == 0)
+	{
+		apu->channel3.lengthCounter = WAVE_LENGTH_MAX;
+	}
+}
+
+// Same loop as the pulse channels, but steps position through 0-31 instead of dutyStep 0-7.
+static void apuStepChannel3(apu_t* apu, uint8_t cycles)
+{
+	uint8_t remainingCycles = cycles;
+	while (remainingCycles > 0)
+	{
+
+		if (apu->channel3.frequencyTimer <= remainingCycles)
+		{
+			remainingCycles -= apu->channel3.frequencyTimer;
+			apu->channel3.frequencyTimer = apuChannel3Period(apu);
+			apu->channel3.position++;
+			if (apu->channel3.position >= WAVE_SAMPLE_COUNT)
+			{
+				apu->channel3.position = 0;
+			}
+		}
+		else
+		{
+			apu->channel3.frequencyTimer -= remainingCycles;
+			remainingCycles = 0;
+		}
+	}
+}
+
+// Reads the current 4-bit sample from wave RAM and applies the NR32 volume shift.
+static uint8_t apuChannel3Output(apu_t* apu)
+{
+	if (!apu->channel3.enabled) {
+		return 0;
+	}
+
+	uint8_t nr32 = APU_REG(apu, IO_REG_NR32);
+	uint8_t sample = apu->waveRam[apu->channel3.position/2];
+	if (apu->channel3.position % 2 == 0)
+	{
+		sample = sample >> 4;
+	}
+	else
+	{
+		sample = (sample & 0x0F);
+	}
+
+	uint8_t  volumeShift = (nr32 & NR32_OUTPUT_LEVEL_MASK) >> NR32_OUTPUT_LEVEL_SHIFT;
+
+	return sample >> waveVolumeShifts[volumeShift];
+}
+
+// 256 Hz. Same as the pulse length clock, using NR34.
+static void apuClockChannel3Length(apu_t* apu)
+{
+	uint8_t nr34 = APU_REG(apu, IO_REG_NR34);
+	if ((nr34 & NRX4_LENGTH_ENABLE_BIT) && apu->channel3.lengthCounter > 0)
+	{
+		apu->channel3.lengthCounter--;
+		if (apu->channel3.lengthCounter == 0)
+		{
+			apu->channel3.enabled = false;
+		}
+	}
 }

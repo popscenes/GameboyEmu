@@ -70,6 +70,13 @@
 #define FRAME_SEQUENCER_STEPS 8
 #define PULSE_LENGTH_MAX 64
 
+#define NR30_DAC_BIT 0x80
+#define NR32_OUTPUT_LEVEL_MASK 0x60
+#define NR32_OUTPUT_LEVEL_SHIFT 5
+#define WAVE_LENGTH_MAX 256
+#define WAVE_FREQUENCY_TIMER_MULTIPLIER 2
+#define WAVE_SAMPLE_COUNT 32 // 16 bytes of wave RAM, two 4-bit samples per byte
+
 #define APU_CLOCK_HZ 4194304
 #define APU_SAMPLE_RATE 44100
 #define APU_SAMPLE_BUFFER_SIZE 4096
@@ -85,10 +92,18 @@ typedef struct {
 } pulseChannel_t;
 
 typedef struct {
+	bool enabled;
+	uint8_t position;        // which of the 32 wave samples is playing (0-31)
+	uint16_t frequencyTimer;
+	uint16_t lengthCounter;  // up to 256, so it doesn't fit in a uint8_t
+} waveChannel_t;
+
+typedef struct {
 	uint8_t registers[APU_REGISTER_COUNT];
 	uint8_t waveRam[WAVE_RAM_SIZE];
 	pulseChannel_t channel1;
 	pulseChannel_t channel2;
+	waveChannel_t channel3;
 	// Channel 1 only: frequency sweep state
 	bool sweepEnabled;
 	uint8_t sweepTimer;

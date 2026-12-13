@@ -1,8 +1,9 @@
 #include "SDL_GameboyAudio.h"
 
-// Upper limit on buffered audio, in tenths of a second. Until the emulator is
-// paced by the audio queue, it runs slightly fast and would build up lag.
-#define AUDIO_MAX_QUEUED_TENTHS 1
+// How much audio to keep queued ahead of the sound card, in milliseconds.
+// Bigger is safer against stutters but adds delay between game and speaker.
+// About 3 frames' worth.
+#define AUDIO_TARGET_QUEUED_MS 50
 
 bool GameBoyAudioInit(SDL_GameBoyAudio_t* audio, int sampleRate)
 {
@@ -41,13 +42,25 @@ void GameBoyAudioQueue(SDL_GameBoyAudio_t* audio, const float* samples, uint32_t
 		return;
 	}
 
-	uint32_t maxQueuedBytes = (audio->sampleRate / 10) * AUDIO_MAX_QUEUED_TENTHS * sizeof(float);
-	if (SDL_GetQueuedAudioSize(audio->device) > maxQueuedBytes)
-	{
-		return;
-	}
-
 	SDL_QueueAudio(audio->device, samples, sampleCount * sizeof(float));
+}
+
+bool GameBoyAudioIsActive(SDL_GameBoyAudio_t* audio)
+{
+	return audio->device != 0;
+}
+
+// Blocks until the queue has dropped back to the target. The emulator produces
+// audio exactly as fast as the sound card plays it, so the two never drift apart.
+// If the queue is already below target (startup, or after a slow frame), this
+// returns immediately and the emulator runs flat out until it catches up.
+void GameBoyAudioWaitForSpace(SDL_GameBoyAudio_t* audio)
+{
+	uint32_t targetBytes = (audio->sampleRate * AUDIO_TARGET_QUEUED_MS / 1000) * sizeof(float);
+	while (SDL_GetQueuedAudioSize(audio->device) > targetBytes)
+	{
+		SDL_Delay(1);
+	}
 }
 
 void GameBoyAudioShutdown(SDL_GameBoyAudio_t* audio)
