@@ -9,6 +9,7 @@
 
 #define HIGH_RAM_START_ADDRESS 0xFF80
 #define HIGH_RAM_END_ADDRESS 0xFFFE
+#define HIGH_RAM_SIZE (HIGH_RAM_END_ADDRESS - HIGH_RAM_START_ADDRESS + 1) // 127 bytes, both ends inclusive
 
 #define IO_REG_JOYPAD 0xff00
 #define IO_REG_DMA 0xff46
@@ -27,7 +28,7 @@ typedef struct {
 } hardwareRegisters_t;
 
 typedef struct {
-	uint8_t highRam[126];
+	uint8_t highRam[HIGH_RAM_SIZE];
 	uint8_t internalRam[8192];
 
 } internalMemory_t;

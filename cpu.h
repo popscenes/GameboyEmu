@@ -46,6 +46,7 @@ typedef struct {
 	uint16_t pc;
 
 	uint8_t ime;
+	bool halted; // set by HALT, cleared when any enabled interrupt is pending
 
 	uint8_t currentIstructionOpCode;
 	uint8_t currentIstructionCBOpCode;

@@ -5,6 +5,14 @@
 #include "GameBoy.h"
 #include "debug.h"
 #include "apu.h"
+#include <stdio.h>
+
+// Serial port. Nothing is connected, but test ROMs (e.g. Blargg's) send their
+// results out over it, so print each byte that gets "sent" to the console.
+#define IO_REG_SERIAL_DATA 0xff01
+#define IO_REG_SERIAL_CONTROL 0xff02
+#define SERIAL_START_INTERNAL_CLOCK 0x81
+static uint8_t serialData = 0;
 
 void requestInterrupt(hardwareRegisters_t* hardwareRegisters, uint8_t flagBit)
 {
@@ -135,6 +143,18 @@ void writeByteToAddress(gameboy_t* gb, uint16_t adderss, uint8_t value)
 	else if (adderss == IO_REG_DMA)
 	{
 		oamDmaTransfer(gb, value);
+	}
+	else if (adderss == IO_REG_SERIAL_DATA)
+	{
+		serialData = value;
+	}
+	else if (adderss == IO_REG_SERIAL_CONTROL)
+	{
+		if (value == SERIAL_START_INTERNAL_CLOCK)
+		{
+			putchar(serialData);
+			fflush(stdout);
+		}
 	}
 	else if (adderss >= INTERNAL_RAM_START_ADDRESS && adderss <= INTERNAL_RAM_END_ADDRESS)
 	{

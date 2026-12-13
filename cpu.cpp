@@ -79,18 +79,20 @@ void PushWordToStack(gameboy_t* gb, uint16_t word)
 	uint8_t loByte = word & 0x00ff;
 	uint8_t hiByte = (word >> 8) & 0x00ff;
 
-	cpu->sp--;
-	writeByteToAddress(gb, cpu->sp, loByte);
+	// Little-endian like the rest of memory: high byte at the higher address,
+	// so the low byte ends up at the new SP.
 	cpu->sp--;
 	writeByteToAddress(gb, cpu->sp, hiByte);
-	
+	cpu->sp--;
+	writeByteToAddress(gb, cpu->sp, loByte);
+
 }
 
 uint16_t PopWordFromStack(gameboy_t* gb)
 {
 	cpu_t* cpu = &gb->cpu;
-	uint8_t hiByte = readByteFromAddress(gb, cpu->sp++);
 	uint8_t loByte = readByteFromAddress(gb, cpu->sp++);
+	uint8_t hiByte = readByteFromAddress(gb, cpu->sp++);
 
 	uint16_t value = (hiByte << 8) | (loByte);
 	return value;
@@ -132,7 +134,11 @@ void ADD_16BitReg(gameboy_t* gb, uint16_t* destReg, uint16_t* sourceReg, const c
 
 	uint8_t hcarry = (((originalValue & 0xFFF) + (sourceValue & 0xFFF)) & 0x1000) == 0x1000;
 	uint8_t carry = (originalValue > (*destReg));
-	setFlags(gb, (*destReg), 0, hcarry, carry);
+
+	// ADD HL,rr leaves Z alone; N is cleared, H and C come from the 16-bit add
+	cpu->f &= FLAG_ZERO;
+	if (hcarry) cpu->f |= FLAG_HALF_CARRY;
+	if (carry) cpu->f |= FLAG_CARRY;
 	cpu->currentIstructionCycles = 8;
 
 	TRACE("ADD %s, %s", destRegName, sourceRegName);
@@ -347,7 +353,7 @@ void INC_8BitReg(gameboy_t* gb, uint8_t* reg, const char* regName)
 	uint8_t originalValue = *reg;
 	(*reg)++;
 
-	uint8_t hcarry = (((originalValue & 0xF) + (*reg & 0xF)) & 0x10) == 0x10;
+	uint8_t hcarry = (((originalValue & 0xF) + 1) & 0x10) == 0x10;
 	cpu->currentIstructionCycles = 4;
 	setFlags(gb, *reg, 0, hcarry, isFlagSet(gb, FLAG_CARRY));
 	TRACE("INC %s", regName);
@@ -910,13 +916,18 @@ void ServiceInterrupt(gameboy_t* gb, uint8_t bit, uint16_t address)
 void HandleInterrupts(gameboy_t* gb)
 {
 	cpu_t* cpu = &gb->cpu;
-	if (!cpu->ime)
+
+	uint8_t pending = gb->hardwareRegisters.interruptFlag & gb->hardwareRegisters.interruptEnable & 0x1F;
+	if (pending == 0)
 	{
 		return;
 	}
 
-	uint8_t pending = gb->hardwareRegisters.interruptFlag & gb->hardwareRegisters.interruptEnable;
-	if (pending == 0)
+	// Any pending enabled interrupt wakes the CPU from HALT, even with IME off.
+	// (With IME off it just carries on after the HALT without servicing it.)
+	cpu->halted = false;
+
+	if (!cpu->ime)
 	{
 		return;
 	}
@@ -946,6 +957,14 @@ void HandleInterrupts(gameboy_t* gb)
 void cpuStep(gameboy_t* gb) {
 
 	cpu_t& cpuInstance = gb->cpu;
+
+	// While halted the CPU does nothing, but time keeps passing so the timer,
+	// screen and APU can raise the interrupt that wakes it (see HandleInterrupts).
+	if (cpuInstance.halted)
+	{
+		cpuInstance.currentIstructionCycles = 4;
+		return;
+	}
 
 	cpuInstance.currentIstructionOpCode = readByteFromAddress(gb, cpuInstance.pc);
 	
@@ -1591,7 +1610,8 @@ void cpuStep(gameboy_t* gb) {
 		case 0x76:
 		{
 			cpuInstance.currentIstructionCycles = 4;
-			TRACE("HALT (unimplemented - treated as NOP)");
+			cpuInstance.halted = true;
+			TRACE("HALT");
 			break;
 		}
 		case 0x77:
@@ -2278,6 +2298,7 @@ void cpuStep(gameboy_t* gb) {
 		case 0xf1:
 		{
 			POP_16BitReq(gb, &cpuInstance.af, "AF");
+			cpuInstance.f &= 0xF0; // the low 4 bits of F don't exist and always read 0
 			break;
 		}
 		case 0xf2:
