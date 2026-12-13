@@ -23,6 +23,13 @@ static void apuStepChannel3(apu_t* apu, uint8_t cycles);
 static uint8_t apuChannel3Output(apu_t* apu);
 static void apuClockChannel3Length(apu_t* apu);
 
+static uint32_t apuChannel4Period(apu_t* apu);
+static void apuTriggerChannel4(apu_t* apu);
+static void apuStepChannel4(apu_t* apu, uint8_t cycles);
+static uint8_t apuChannel4Output(apu_t* apu);
+static void apuClockChannel4Length(apu_t* apu);
+static void apuClockChannel4Envelope(apu_t* apu);
+
 // Bits that always read back as 1 (write-only or unused bits), indexed from NR10
 static const uint8_t apuRegisterReadMasks[APU_REGISTER_COUNT] = {
 	0x80, 0x3F, 0x00, 0xFF, 0xBF, // NR10-NR14
@@ -44,6 +51,9 @@ static const uint8_t dutyPatterns[DUTY_PATTERN_COUNT][DUTY_PATTERN_STEPS] = {
 // 0 = mute (shift 4 leaves nothing), 1 = 100%, 2 = 50%, 3 = 25%
 static const uint8_t waveVolumeShifts[4] = { 4, 0, 1, 2 };
 
+// NR43 divisor code (bits 0-2) -> base number of CPU cycles between LFSR steps
+static const uint8_t noiseDivisors[NOISE_DIVISOR_COUNT] = { 8, 16, 32, 48, 64, 80, 96, 112 };
+
 void apuInit(apu_t* apu)
 {
 	APU_REG(apu, IO_REG_NR50) = 0x77;
@@ -57,6 +67,7 @@ void apuStep(apu_t* apu, uint8_t cycles)
 	apuStepChannel1(apu, cycles);
 	apuStepChannel2(apu, cycles);
 	apuStepChannel3(apu, cycles);
+	apuStepChannel4(apu, cycles);
 
 	apu->sampleCycleAccumulator += cycles * APU_SAMPLE_RATE;
 	while (apu->sampleCycleAccumulator >= APU_CLOCK_HZ)
@@ -98,6 +109,10 @@ uint8_t apuReadByte(apu_t* apu, uint16_t address)
 		if (apu->channel3.enabled)
 		{
 			status |= NR52_BIT_CH3_ON;
+		}
+		if (apu->channel4.enabled)
+		{
+			status |= NR52_BIT_CH4_ON;
 		}
 		return status | readMask;
 	}
@@ -175,6 +190,24 @@ void apuWriteByte(apu_t* apu, uint16_t address, uint8_t value)
 	{
 		apuTriggerChannel3(apu);
 	}
+
+	if (address == IO_REG_NR41)
+	{
+		apu->channel4.lengthCounter = PULSE_LENGTH_MAX - (value & NRX1_LENGTH_MASK);
+	}
+
+	if (address == IO_REG_NR42)
+	{
+		if ((value & NRX2_DAC_MASK) == 0)
+		{
+			apu->channel4.enabled = false;
+		}
+	}
+
+	if (address == IO_REG_NR44 && (value & NRX4_TRIGGER_BIT))
+	{
+		apuTriggerChannel4(apu);
+	}
 }
 
 static uint16_t apuChannel2Period(apu_t* apu)
@@ -249,7 +282,7 @@ static uint8_t apuChannel2Output(apu_t* apu)
 static float apuMixSample(apu_t* apu)
 {
 	
-	return (apuChannel2Output(apu) + apuChannel1Output(apu) + apuChannel3Output(apu)) / (float)(CHANNEL_MAX_VOLUME*3);
+	return (apuChannel2Output(apu) + apuChannel1Output(apu) + apuChannel3Output(apu) + apuChannel4Output(apu)) / (float)(CHANNEL_MAX_VOLUME*4);
 }
 
 // Called every instruction. Every FRAME_SEQUENCER_PERIOD cycles, advance
@@ -272,11 +305,13 @@ static void apuStepFrameSequencer(apu_t* apu, uint8_t cycles)
 		apuClockChannel2Length(apu);
 		apuClockChannel1Length(apu);
 		apuClockChannel3Length(apu);
+		apuClockChannel4Length(apu);
 	}
 	if (apu->frameSequencerStep == 7)
 	{
 		apuClockChannel2Envelope(apu);
 		apuClockChannel1Envelope(apu);
+		apuClockChannel4Envelope(apu);
 	}
 
 	if (apu->frameSequencerStep == 2 || apu->frameSequencerStep == 6)
@@ -633,6 +668,124 @@ static void apuClockChannel3Length(apu_t* apu)
 		if (apu->channel3.lengthCounter == 0)
 		{
 			apu->channel3.enabled = false;
+		}
+	}
+}
+// ---------------- Channel 4: noise ----------------
+// Same volume envelope and length as the pulse channels, but instead of a duty
+// pattern the output comes from a pseudo-random shift register (the LFSR).
+
+// noiseDivisors[divisor code] << clock shift, both from NR43.
+static uint32_t apuChannel4Period(apu_t* apu)
+{
+	uint8_t nr43 = APU_REG(apu, IO_REG_NR43);
+	uint32_t period = noiseDivisors[nr43 & NR43_DIVISOR_CODE_MASK] << ((nr43 & NR43_CLOCK_SHIFT_MASK) >> NR43_CLOCK_SHIFT_SHIFT);
+	return period;
+}
+
+static void apuTriggerChannel4(apu_t* apu)
+{
+	uint8_t nr42 = APU_REG(apu, IO_REG_NR42);
+
+	apu->channel4.enabled = true;
+	if ((nr42 & NRX2_DAC_MASK) == 0)
+	{
+		apu->channel4.enabled = false;
+	}
+	apu->channel4.volume = (nr42 & NRX2_VOLUME_MASK) >> NRX2_VOLUME_SHIFT;
+	apu->channel4.frequencyTimer = apuChannel4Period(apu);
+	if (apu->channel4.lengthCounter == 0)
+	{
+		apu->channel4.lengthCounter = PULSE_LENGTH_MAX;
+	}
+
+	apu->channel4.envelopeTimer = (nr42 & NRX2_ENVELOPE_PERIOD_MASK);
+	apu->channel4.lfsr = LFSR_INITIAL;
+}
+
+// Same timer loop as the other channels, but each time the timer runs out,
+// step the LFSR once instead of advancing a position.
+static void apuStepChannel4(apu_t* apu, uint8_t cycles)
+{
+	uint8_t nr43 = APU_REG(apu, IO_REG_NR43);
+
+	uint8_t remainingCycles = cycles;
+	while (remainingCycles > 0)
+	{
+
+		if (apu->channel4.frequencyTimer <= remainingCycles)
+		{
+			remainingCycles -= apu->channel4.frequencyTimer;
+			apu->channel4.frequencyTimer = apuChannel4Period(apu);
+			uint8_t feedback = (apu->channel4.lfsr & 1) ^ ((apu->channel4.lfsr >> 1) & 1);
+			apu->channel4.lfsr >>= 1;
+			apu->channel4.lfsr |= feedback << LFSR_TOP_BIT;
+			if (nr43 & NR43_WIDTH_MODE_BIT)
+			{
+				apu->channel4.lfsr &= ~(1 << LFSR_WIDTH_7_BIT);      // clear bit 6
+				apu->channel4.lfsr |= feedback << LFSR_WIDTH_7_BIT;  // set it to feedback
+			}
+		}
+		else
+		{
+			apu->channel4.frequencyTimer -= remainingCycles;
+			remainingCycles = 0;
+		}
+	}
+}
+
+// High (volume) when bit 0 of the LFSR is 0, low (0) when it's 1.
+static uint8_t apuChannel4Output(apu_t* apu)
+{
+	if (apu->channel4.enabled && ((apu->channel4.lfsr & 1) == 0))
+	{
+		return apu->channel4.volume;
+	}
+	return 0;
+}
+
+// 256 Hz. Same as the pulse length clock, using NR44.
+static void apuClockChannel4Length(apu_t* apu)
+{
+	uint8_t nr44 = APU_REG(apu, IO_REG_NR44);
+	if ((nr44 & NRX4_LENGTH_ENABLE_BIT) && apu->channel4.lengthCounter > 0)
+	{
+		apu->channel4.lengthCounter--;
+		if (apu->channel4.lengthCounter == 0)
+		{
+			apu->channel4.enabled = false;
+		}
+	}
+}
+
+// 64 Hz. Same as the pulse envelope clock, using NR42.
+static void apuClockChannel4Envelope(apu_t* apu)
+{
+	uint8_t nr42 = APU_REG(apu, IO_REG_NR42);
+	uint8_t period = (nr42 & NRX2_ENVELOPE_PERIOD_MASK);
+	if (period == 0)
+	{
+		return;
+	}
+
+	apu->channel4.envelopeTimer--;
+	if (apu->channel4.envelopeTimer == 0)
+	{
+		apu->channel4.envelopeTimer = period;
+		if (nr42 & NRX2_ENVELOPE_INCREASE_BIT)
+		{
+			apu->channel4.volume++;
+			if (apu->channel4.volume > CHANNEL_MAX_VOLUME)
+			{
+				apu->channel4.volume = CHANNEL_MAX_VOLUME;
+			}
+		}
+		else
+		{
+			if (apu->channel4.volume > 0)
+			{
+				apu->channel4.volume--;
+			}
 		}
 	}
 }

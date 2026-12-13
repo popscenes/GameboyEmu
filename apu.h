@@ -77,6 +77,15 @@
 #define WAVE_FREQUENCY_TIMER_MULTIPLIER 2
 #define WAVE_SAMPLE_COUNT 32 // 16 bytes of wave RAM, two 4-bit samples per byte
 
+#define NR43_CLOCK_SHIFT_MASK 0xF0
+#define NR43_CLOCK_SHIFT_SHIFT 4
+#define NR43_WIDTH_MODE_BIT 0x08     // 1 = 7-bit LFSR (more tonal), 0 = 15-bit (hiss)
+#define NR43_DIVISOR_CODE_MASK 0x07
+#define NOISE_DIVISOR_COUNT 8
+#define LFSR_INITIAL 0x7FFF          // all 15 bits set on trigger
+#define LFSR_TOP_BIT 14              // feedback goes into bit 14...
+#define LFSR_WIDTH_7_BIT 6           // ...and also into bit 6 in 7-bit mode
+
 #define APU_CLOCK_HZ 4194304
 #define APU_SAMPLE_RATE 44100
 #define APU_SAMPLE_BUFFER_SIZE 4096
@@ -99,11 +108,21 @@ typedef struct {
 } waveChannel_t;
 
 typedef struct {
+	bool enabled;
+	uint8_t volume;
+	uint32_t frequencyTimer; // noise periods go up to 112 << 15, too big for uint16_t
+	uint16_t lfsr;           // 15-bit linear feedback shift register (the "random" generator)
+	uint8_t lengthCounter;
+	uint8_t envelopeTimer;
+} noiseChannel_t;
+
+typedef struct {
 	uint8_t registers[APU_REGISTER_COUNT];
 	uint8_t waveRam[WAVE_RAM_SIZE];
 	pulseChannel_t channel1;
 	pulseChannel_t channel2;
 	waveChannel_t channel3;
+	noiseChannel_t channel4;
 	// Channel 1 only: frequency sweep state
 	bool sweepEnabled;
 	uint8_t sweepTimer;
